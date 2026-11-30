@@ -5,6 +5,7 @@ import logging
 from .scene_detector import detect_scenes_with_progress, cancel_detection
 from .audio_analyzer import analyze_audio_with_progress, cancel_audio_analysis
 from .thumbnail_cache import pregenerate_with_progress, cancel_pregeneration
+from .motion_script import generate_motion_script_with_progress, cancel_motion_script
 from .settings import get_video_folders
 from .video_library import is_path_in_allowed_folders
 from .grants import can_read
@@ -113,6 +114,45 @@ async def handle_cancel_scene_detection(msg):
     return {"success": True}
 
 
+async def handle_generate_motion_script(websocket, msg, command, request_id):
+    logger.info("WS command: generate_motion_script (with progress)")
+
+    vpath = msg.get("videoPath")
+    if not vpath or not _is_allowed_path(vpath):
+        resp = {"type": "result", "command": command, "success": False, "error": "Access denied"}
+        if request_id is not None:
+            resp["_requestId"] = request_id
+        await websocket.send_json(resp)
+        return None
+
+    async def _run(ws, cmd, rid, vp, tr, inv):
+        async for update in generate_motion_script_with_progress(
+            video_path=vp,
+            time_range=tr,
+            invert=inv,
+        ):
+            update["command"] = cmd
+            if rid is not None:
+                update["_requestId"] = rid
+            await ws.send_json(update)
+
+    task = asyncio.create_task(
+        _run(
+            websocket, command, request_id,
+            vpath,
+            msg.get("timeRange"),
+            bool(msg.get("invert", False)),
+        )
+    )
+    return task
+
+
+async def handle_cancel_motion_script(msg):
+    logger.info("WS command: cancel_motion_script")
+    cancel_motion_script()
+    return {"success": True}
+
+
 async def handle_analyze_audio(websocket, msg, command, request_id):
     logger.info("WS command: analyze_audio (with progress)")
 
@@ -205,6 +245,8 @@ HANDLERS = {
     "cleanup": handle_cleanup,
     "detect_scenes": handle_detect_scenes,
     "cancel_scene_detection": handle_cancel_scene_detection,
+    "generate_motion_script": handle_generate_motion_script,
+    "cancel_motion_script": handle_cancel_motion_script,
     "analyze_audio": handle_analyze_audio,
     "cancel_audio_analysis": handle_cancel_audio_analysis,
     "pregenerate_thumbnails": handle_pregenerate_thumbnails,

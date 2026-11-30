@@ -1,0 +1,80 @@
+import pytest
+
+from bridge import server, ws_handlers
+
+WS_URL = "ws://127.0.0.1:9876/ws/tracking"
+COMMAND = "generate_motion_script"
+
+
+@pytest.fixture
+def stub_tracker(monkeypatch):
+    async def initialize():
+        return {"success": True}
+
+    monkeypatch.setattr(server.tracker, "initialize", initialize)
+
+
+@pytest.fixture
+def cancels(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ws_handlers, "cancel_motion_script", lambda: seen.append("handler"))
+    monkeypatch.setattr(server, "cancel_motion_script", lambda: seen.append("disconnect"))
+    return seen
+
+
+@pytest.fixture
+def fake_generator(monkeypatch):
+    calls = []
+
+    async def fake(video_path, time_range=None, invert=False):
+        calls.append((video_path, time_range, invert))
+        yield {"type": "progress", "percent": 50, "stage": "tracking"}
+        yield {"type": "result", "success": True, "actions": [{"at": 0, "pos": 0}], "stats": {}}
+
+    monkeypatch.setattr(ws_handlers, "generate_motion_script_with_progress", fake)
+    return calls
+
+
+def test_progress_and_result_reach_client(client, stub_tracker, cancels, fake_generator, monkeypatch):
+    monkeypatch.setattr(ws_handlers, "_is_allowed_path", lambda path: True)
+    with client.websocket_connect(WS_URL) as ws:
+        ws.send_json({
+            "command": COMMAND,
+            "_requestId": 7,
+            "videoPath": "/videos/a.mp4",
+            "timeRange": {"start": 1000, "end": 5000},
+            "invert": 1,
+        })
+        progress = ws.receive_json()
+        result = ws.receive_json()
+
+    assert progress == {"type": "progress", "percent": 50, "stage": "tracking", "command": COMMAND, "_requestId": 7}
+    assert result["type"] == "result"
+    assert result["success"] is True
+    assert result["actions"] == [{"at": 0, "pos": 0}]
+    assert result["command"] == COMMAND
+    assert result["_requestId"] == 7
+    assert fake_generator == [("/videos/a.mp4", {"start": 1000, "end": 5000}, True)]
+
+
+def test_disallowed_path_is_denied(client, stub_tracker, cancels, fake_generator, monkeypatch):
+    monkeypatch.setattr(ws_handlers, "_is_allowed_path", lambda path: False)
+    with client.websocket_connect(WS_URL) as ws:
+        ws.send_json({"command": COMMAND, "_requestId": 2, "videoPath": "/etc/passwd"})
+        resp = ws.receive_json()
+
+    assert resp == {"type": "result", "command": COMMAND, "success": False, "error": "Access denied", "_requestId": 2}
+    assert fake_generator == []
+
+
+def test_cancel_calls_cancel_function(client, stub_tracker, cancels):
+    with client.websocket_connect(WS_URL) as ws:
+        ws.send_json({"command": "cancel_motion_script", "_requestId": 3})
+        resp = ws.receive_json()
+
+    assert resp == {"success": True, "command": "cancel_motion_script", "_requestId": 3}
+    assert "handler" in cancels
+
+
+def test_capabilities_include_motion_script(client):
+    assert "motion_script" in client.get("/capabilities").json()["capabilities"]

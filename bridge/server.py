@@ -22,6 +22,7 @@ from .scene_detector import detect_scenes, cancel_detection
 from .video_stitcher import start_stitch_background, get_stitch_progress, cancel_stitching
 from .audio_analyzer import cancel_audio_analysis
 from .thumbnail_cache import cancel_pregeneration
+from .motion_script import cancel_motion_script
 from .settings import get_video_folders, get_settings, update_settings, add_video_folder, remove_video_folder
 from .url_loader import start_download as ytdlp_start_download, fetch_video_info as ytdlp_fetch_video_info, get_active_downloads as ytdlp_get_active_downloads
 from .updater import check_for_update, get_cached_update, get_update_status, start_update
@@ -105,7 +106,7 @@ async def health():
 
 @app.get("/capabilities")
 async def capabilities():
-    caps = ["files", "scenes", "tracking", "audio_analysis", "folders"]
+    caps = ["files", "scenes", "tracking", "audio_analysis", "folders", "motion_script"]
     if get_video_folders():
         caps.append("local_videos")
     return {
@@ -601,6 +602,7 @@ async def tracking_ws(websocket: WebSocket):
     logger.info("Tracking WebSocket connected")
 
     scene_detect_task = None
+    motion_script_task = None
     audio_analyze_task = None
     thumbnail_pregen_task = None
 
@@ -639,6 +641,10 @@ async def tracking_ws(websocket: WebSocket):
                     result = await handler(websocket, msg, command, request_id)
                     scene_detect_task = result
                     result = None
+                elif command == "generate_motion_script":
+                    result = await handler(websocket, msg, command, request_id)
+                    motion_script_task = result
+                    result = None
                 elif command == "analyze_audio":
                     result = await handler(websocket, msg, command, request_id)
                     audio_analyze_task = result
@@ -647,10 +653,12 @@ async def tracking_ws(websocket: WebSocket):
                     result = await handler(websocket, msg, command, request_id)
                     thumbnail_pregen_task = result
                     result = None
-                elif command in ("cancel_scene_detection", "cancel_audio_analysis", "cancel_thumbnail_pregeneration", "cancel_download", "ping"):
+                elif command in ("cancel_scene_detection", "cancel_motion_script", "cancel_audio_analysis", "cancel_thumbnail_pregeneration", "cancel_download", "ping"):
                     result = await handler(msg)
                     if command == "cancel_scene_detection":
                         scene_detect_task = None
+                    elif command == "cancel_motion_script":
+                        motion_script_task = None
                     elif command == "cancel_audio_analysis":
                         audio_analyze_task = None
                     elif command == "cancel_thumbnail_pregeneration":
@@ -688,6 +696,10 @@ async def tracking_ws(websocket: WebSocket):
             cancel_detection()
             scene_detect_task.cancel()
             logger.info("Cancelled scene detection due to WebSocket disconnect")
+        if motion_script_task is not None:
+            cancel_motion_script()
+            motion_script_task.cancel()
+            logger.info("Cancelled motion script due to WebSocket disconnect")
         if audio_analyze_task is not None:
             cancel_audio_analysis()
             audio_analyze_task.cancel()
