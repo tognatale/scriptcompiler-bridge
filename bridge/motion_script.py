@@ -30,7 +30,6 @@ class _Cancelled(Exception):
 
 
 def _read_cell_motion(video_path, start_ms, end_ms, progress_state, cancel_event):
-    """Return (frame indices, fps, per-cell vertical flow [T, cells], analysis height)."""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ValueError("Could not open video")
@@ -60,7 +59,6 @@ def _read_cell_motion(video_path, start_ms, end_ms, progress_state, cancel_event
             if not ok:
                 break
             h, w = frame.shape[:2]
-            # shortcut: exact 2:1 frames are treated as side-by-side VR and only the left eye is used
             if 1.95 * h <= w <= 2.05 * h:
                 frame = frame[:, : w // 2]
                 w //= 2
@@ -106,7 +104,6 @@ def _bandpass(x, fps):
 
 
 def _combine_cells(disp, fps):
-    """Blend the cells that carry the strongest up and down motion, window by window."""
     n = len(disp)
     win = max(4, int(WINDOW_S * fps))
     hop = max(1, win // 4)
@@ -136,7 +133,6 @@ def _combine_cells(disp, fps):
 
 
 def _local_range(signal, fps):
-    """Robust low and high of the signal around every frame."""
     n = len(signal)
     half = max(2, int(RANGE_WINDOW_S * fps / 2))
     centers = np.arange(0, n, max(1, int(fps / 4)))
@@ -155,9 +151,7 @@ def _refine_peak(y, i):
 
 
 def _motion_to_actions(frames, fps, motion, height, invert=False):
-    """Turn per-cell vertical flow into funscript actions in video time."""
     disp = _bandpass(np.cumsum(motion, axis=0), fps)
-    # screen y grows downward, so moving up on screen gives a high position
     signal = -_combine_cells(disp, fps)
     lo, hi = _local_range(signal, fps)
     span = hi - lo

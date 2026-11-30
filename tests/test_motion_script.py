@@ -31,7 +31,6 @@ def test_points_sit_on_tops_and_bottoms():
     frames, motion = _sine_motion()
     actions, strokes = m._motion_to_actions(frames, FPS, motion, 144)
     high, low, n_high, n_low = _phase_ms(actions)
-    # screen y = sin, so the patch is highest on screen at 750 ms and lowest at 250 ms
     assert abs(high - 750) <= 34
     assert abs(low - 250) <= 34
     assert n_high >= 17 and n_low >= 17
