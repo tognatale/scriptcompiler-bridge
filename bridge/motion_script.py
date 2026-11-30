@@ -23,13 +23,22 @@ CELL_MIN_CORR = 0.3
 PROMINENCE_OF_RANGE = 0.1
 MIN_RANGE_FRACTION = 0.004
 MIN_STROKE_S = 0.15
+PREVIEW_WINDOW_S = 30.0
+PREVIEW_SETTLE_S = 4.0
+PREVIEW_EVERY_S = 0.5
 
 
 class _Cancelled(Exception):
     pass
 
 
-def _read_cell_motion(video_path, start_ms, end_ms, progress_state, cancel_event):
+def _zero_cuts(motion, diffs):
+    typical = np.median(diffs[1:]) if len(diffs) > 1 else 0
+    motion[diffs > max(20.0, 5 * typical)] = 0
+    return motion
+
+
+def _read_cell_motion(video_path, start_ms, end_ms, progress_state, cancel_event, on_chunk=None):
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ValueError("Could not open video")
@@ -79,14 +88,13 @@ def _read_cell_motion(video_path, start_ms, end_ms, progress_state, cancel_event
             prev = gray
             if progress_state is not None and i % 15 == 0:
                 progress_state["percent"] = int(90 * i / count)
+                progress_state["at"] = int(round((first + i) * 1000 / fps))
+            if on_chunk is not None and i % 15 == 0:
+                on_chunk(rows, diffs, first, fps, size[1])
         if len(rows) < 2:
             raise ValueError("Could not read frames from the video")
 
-        motion = np.vstack(rows)
-        diffs = np.array(diffs)
-        typical = np.median(diffs[1:]) if len(diffs) > 1 else 0
-        cuts = diffs > max(20.0, 5 * typical)
-        motion[cuts] = 0
+        motion = _zero_cuts(np.vstack(rows), np.array(diffs))
         frames = np.arange(first, first + len(rows))
         return frames, fps, motion, size[1]
     finally:
@@ -193,6 +201,16 @@ def _motion_to_actions(frames, fps, motion, height, invert=False):
     return deduped, len(kept)
 
 
+def _preview_points(rows, diffs, first, fps, height, invert, after, lo, hi):
+    n = len(rows)
+    s = max(0, n - int(PREVIEW_WINDOW_S * fps))
+    motion = _zero_cuts(np.vstack(rows[s:]), np.array(diffs[s:]))
+    actions, _ = _motion_to_actions(np.arange(first + s, first + n), fps, motion, height, invert)
+    settled = (first + n - 1) * 1000 / fps - PREVIEW_SETTLE_S * 1000
+    floor = max(after, lo - 1, (first + s) * 1000 / fps + PREVIEW_SETTLE_S * 1000 if s else -1)
+    return [a for a in actions if floor < a["at"] <= min(settled, hi)], max(after, settled)
+
+
 def _generate_sync(video_path, time_range, invert, progress_state, cancel_event):
     started = time.time()
     start_ms = end_ms = None
@@ -204,6 +222,21 @@ def _generate_sync(video_path, time_range, invert, progress_state, cancel_event)
             return {"success": False, "error": "timeRange needs start and end in milliseconds"}
         if end_ms <= start_ms:
             return {"success": False, "error": "Range end must be after its start"}
+    on_chunk = None
+    if progress_state is not None:
+        progress_state.setdefault("points", [])
+        preview = {"after": -1, "last": 0.0}
+        lo = 0 if start_ms is None else start_ms
+        hi = float("inf") if end_ms is None else end_ms
+
+        def on_chunk(rows, diffs, first, fps, height):
+            now = time.monotonic()
+            if now - preview["last"] < PREVIEW_EVERY_S or len(rows) < 6 * fps:
+                return
+            preview["last"] = now
+            points, preview["after"] = _preview_points(rows, diffs, first, fps, height, invert, preview["after"], lo, hi)
+            progress_state["points"].extend(points)
+
     try:
         frames, fps, motion, height = _read_cell_motion(
             video_path,
@@ -211,6 +244,7 @@ def _generate_sync(video_path, time_range, invert, progress_state, cancel_event)
             None if end_ms is None else end_ms + EDGE_MARGIN_MS,
             progress_state,
             cancel_event,
+            on_chunk,
         )
         if progress_state is not None:
             progress_state["stage"] = "analyzing motion"
@@ -249,19 +283,27 @@ async def generate_motion_script_with_progress(video_path, time_range=None, inve
     if cancel_event is None:
         cancel_event = threading.Event()
     loop = asyncio.get_running_loop()
-    progress_state = {"percent": 0, "stage": "reading motion"}
+    progress_state = {"percent": 0, "stage": "reading motion", "at": 0, "points": []}
     future = loop.run_in_executor(
         HEAVY_EXECUTOR, _generate_sync, video_path, time_range, invert, progress_state, cancel_event
     )
 
     last = None
+    sent = 0
     try:
         while not future.done():
             await asyncio.sleep(0.5)
-            now = (progress_state["percent"], progress_state["stage"])
-            if now != last and not future.done():
+            if future.done():
+                break
+            points = progress_state["points"][sent:]
+            sent += len(points)
+            now = (progress_state["percent"], progress_state["stage"], progress_state["at"])
+            if now != last or points:
                 last = now
-                yield {"type": "progress", "percent": now[0], "stage": now[1]}
+                update = {"type": "progress", "percent": now[0], "stage": now[1], "at": now[2]}
+                if points:
+                    update["points"] = points
+                yield update
         result = await future
     finally:
         if not future.done():

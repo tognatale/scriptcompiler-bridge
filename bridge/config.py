@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 
-BRIDGE_VERSION = "1.4.1"
+BRIDGE_VERSION = "1.5.0"
 BRIDGE_NAME = "ScriptCompiler Bridge"
 GITHUB_REPO = "telemacy/scriptcompiler-bridge"
 

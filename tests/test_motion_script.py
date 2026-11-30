@@ -1,6 +1,7 @@
 import asyncio
 import math
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -84,6 +85,46 @@ def test_video_range_end_to_end(moving_patch_video):
     assert abs(high - 750) <= 40
     assert abs(low - 250) <= 40
     assert n_high >= 3 and n_low >= 3
+
+
+def test_live_preview_points_match_the_final_points():
+    frames, motion = _sine_motion(seconds=60)
+    final, _ = m._motion_to_actions(frames, FPS, motion, 144)
+    rows, diffs = list(motion), [0.0] * len(motion)
+    got, after = [], -1
+    for n in range(6 * FPS, len(rows) + 1, FPS // 2):
+        points, after = m._preview_points(rows[:n], diffs[:n], 0, FPS, 144, False, after, 0, float("inf"))
+        got += points
+    ats = [a["at"] for a in got]
+    assert ats == sorted(set(ats))
+    final_ats = np.array([a["at"] for a in final if a["at"] <= ats[-1]])
+    assert len(got) >= 0.95 * len(final_ats)
+    assert all(np.min(np.abs(final_ats - at)) <= 1000 / FPS for at in ats)
+
+
+def test_live_preview_respects_the_range():
+    frames, motion = _sine_motion(seconds=30)
+    points, _ = m._preview_points(list(motion), [0.0] * len(motion), 0, FPS, 144, False, -1, 5000, 15000)
+    assert points and all(5000 <= a["at"] <= 15000 for a in points)
+
+
+def test_progress_carries_time_and_live_points(monkeypatch):
+    def fake(video_path, time_range, invert, progress_state, cancel_event):
+        progress_state["at"] = 4000
+        progress_state["points"].extend([{"at": 1000, "pos": 0}, {"at": 1500, "pos": 100}])
+        time.sleep(1.2)
+        return {"success": True, "actions": [], "stats": {}}
+
+    monkeypatch.setattr(m, "_generate_sync", fake)
+
+    async def collect():
+        return [u async for u in m.generate_motion_script_with_progress("a.mp4")]
+
+    updates = asyncio.run(collect())
+    progress = [u for u in updates if u["type"] == "progress"]
+    assert progress[0]["at"] == 4000
+    assert [p for u in progress for p in u.get("points", [])] == [{"at": 1000, "pos": 0}, {"at": 1500, "pos": 100}]
+    assert updates[-1]["type"] == "result"
 
 
 def test_bad_range_is_rejected(moving_patch_video):
