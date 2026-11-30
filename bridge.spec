@@ -40,7 +40,7 @@ _global_excludes = [
     'Crypto', 'cryptography',
     'psutil',
     'jedi', 'parso',
-    'pytest', 'unittest',
+    'pytest',
     'setuptools', 'pip', 'wheel',
 ]
 

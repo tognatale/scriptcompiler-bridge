@@ -1,6 +1,6 @@
 #define MyAppName "ScriptCompiler Bridge"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 #define MyAppPublisher "ScriptCompiler"
 #define MyAppURL "https://github.com/tognatale/scriptcompiler-bridge"
