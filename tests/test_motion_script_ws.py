@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from bridge import server, ws_handlers
@@ -15,14 +17,6 @@ def stub_tracker(monkeypatch):
 
 
 @pytest.fixture
-def cancels(monkeypatch):
-    seen = []
-    monkeypatch.setattr(ws_handlers, "cancel_motion_script", lambda: seen.append("handler"))
-    monkeypatch.setattr(server, "cancel_motion_script", lambda: seen.append("disconnect"))
-    return seen
-
-
-@pytest.fixture
 def fake_generator(monkeypatch):
     calls = []
 
@@ -35,7 +29,7 @@ def fake_generator(monkeypatch):
     return calls
 
 
-def test_progress_and_result_reach_client(client, stub_tracker, cancels, fake_generator, monkeypatch):
+def test_progress_and_result_reach_client(client, stub_tracker, fake_generator, monkeypatch):
     monkeypatch.setattr(ws_handlers, "_is_allowed_path", lambda path: True)
     with client.websocket_connect(WS_URL) as ws:
         ws.send_json({
@@ -57,7 +51,7 @@ def test_progress_and_result_reach_client(client, stub_tracker, cancels, fake_ge
     assert fake_generator == [("/videos/a.mp4", {"start": 1000, "end": 5000}, True)]
 
 
-def test_disallowed_path_is_denied(client, stub_tracker, cancels, fake_generator, monkeypatch):
+def test_disallowed_path_is_denied(client, stub_tracker, fake_generator, monkeypatch):
     monkeypatch.setattr(ws_handlers, "_is_allowed_path", lambda path: False)
     with client.websocket_connect(WS_URL) as ws:
         ws.send_json({"command": COMMAND, "_requestId": 2, "videoPath": "/etc/passwd"})
@@ -67,13 +61,27 @@ def test_disallowed_path_is_denied(client, stub_tracker, cancels, fake_generator
     assert fake_generator == []
 
 
-def test_cancel_calls_cancel_function(client, stub_tracker, cancels):
+def test_cancel_stops_the_running_job(client, stub_tracker, monkeypatch):
+    monkeypatch.setattr(ws_handlers, "_is_allowed_path", lambda path: True)
+    seen = []
+
+    async def hanging(video_path, time_range=None, invert=False):
+        try:
+            yield {"type": "progress", "percent": 1, "stage": "reading motion"}
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            seen.append("cancelled")
+            raise
+
+    monkeypatch.setattr(ws_handlers, "generate_motion_script_with_progress", hanging)
     with client.websocket_connect(WS_URL) as ws:
+        ws.send_json({"command": COMMAND, "_requestId": 1, "videoPath": "/videos/a.mp4"})
+        ws.receive_json()
         ws.send_json({"command": "cancel_motion_script", "_requestId": 3})
         resp = ws.receive_json()
 
     assert resp == {"success": True, "command": "cancel_motion_script", "_requestId": 3}
-    assert "handler" in cancels
+    assert seen == ["cancelled"]
 
 
 def test_capabilities_include_motion_script(client):

@@ -5,7 +5,7 @@ import logging
 from .scene_detector import detect_scenes_with_progress, cancel_detection
 from .audio_analyzer import analyze_audio_with_progress, cancel_audio_analysis
 from .thumbnail_cache import pregenerate_with_progress, cancel_pregeneration
-from .motion_script import generate_motion_script_with_progress, cancel_motion_script
+from .motion_script import generate_motion_script_with_progress
 from .settings import get_video_folders
 from .video_library import is_path_in_allowed_folders
 from .grants import can_read
@@ -149,7 +149,6 @@ async def handle_generate_motion_script(websocket, msg, command, request_id):
 
 async def handle_cancel_motion_script(msg):
     logger.info("WS command: cancel_motion_script")
-    cancel_motion_script()
     return {"success": True}
 
 

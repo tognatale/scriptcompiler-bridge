@@ -11,8 +11,6 @@ from .config import HEAVY_EXECUTOR
 
 logger = logging.getLogger(__name__)
 
-_cancel_event = threading.Event()
-
 ANALYSIS_WIDTH = 256
 GRID_ROWS = 6
 GRID_COLS = 8
@@ -31,11 +29,7 @@ class _Cancelled(Exception):
     pass
 
 
-def cancel_motion_script():
-    _cancel_event.set()
-
-
-def _read_cell_motion(video_path, start_ms, end_ms, progress_state):
+def _read_cell_motion(video_path, start_ms, end_ms, progress_state, cancel_event):
     """Return (frame indices, fps, per-cell vertical flow [T, cells], analysis height)."""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -60,14 +54,14 @@ def _read_cell_motion(video_path, start_ms, end_ms, progress_state):
         diffs = []
         count = last - first + 1
         for i in range(count):
-            if _cancel_event.is_set():
+            if cancel_event.is_set():
                 raise _Cancelled()
             ok, frame = cap.read()
             if not ok:
                 break
             h, w = frame.shape[:2]
-            # shortcut: 2:1 frames are treated as side-by-side VR and only the left eye is used
-            if w >= 1.9 * h:
+            # shortcut: exact 2:1 frames are treated as side-by-side VR and only the left eye is used
+            if 1.95 * h <= w <= 2.05 * h:
                 frame = frame[:, : w // 2]
                 w //= 2
             if size is None:
@@ -205,8 +199,7 @@ def _motion_to_actions(frames, fps, motion, height, invert=False):
     return deduped, len(kept)
 
 
-def _generate_sync(video_path, time_range, invert, progress_state):
-    _cancel_event.clear()
+def _generate_sync(video_path, time_range, invert, progress_state, cancel_event):
     started = time.time()
     start_ms = end_ms = None
     if time_range:
@@ -223,6 +216,7 @@ def _generate_sync(video_path, time_range, invert, progress_state):
             0 if start_ms is None else max(0, start_ms - EDGE_MARGIN_MS),
             None if end_ms is None else end_ms + EDGE_MARGIN_MS,
             progress_state,
+            cancel_event,
         )
         if progress_state is not None:
             progress_state["stage"] = "analyzing motion"
@@ -253,23 +247,30 @@ def _generate_sync(video_path, time_range, invert, progress_state):
     }
 
 
-async def generate_motion_script_with_progress(video_path, time_range=None, invert=False):
+async def generate_motion_script_with_progress(video_path, time_range=None, invert=False, cancel_event=None):
     if not video_path:
         yield {"type": "result", "success": False, "error": "No video path provided"}
         return
 
+    if cancel_event is None:
+        cancel_event = threading.Event()
     loop = asyncio.get_running_loop()
     progress_state = {"percent": 0, "stage": "reading motion"}
-    future = loop.run_in_executor(HEAVY_EXECUTOR, _generate_sync, video_path, time_range, invert, progress_state)
+    future = loop.run_in_executor(
+        HEAVY_EXECUTOR, _generate_sync, video_path, time_range, invert, progress_state, cancel_event
+    )
 
     last = None
-    while not future.done():
-        await asyncio.sleep(0.5)
-        now = (progress_state["percent"], progress_state["stage"])
-        if now != last and not future.done():
-            last = now
-            yield {"type": "progress", "percent": now[0], "stage": now[1]}
-
-    result = await future
+    try:
+        while not future.done():
+            await asyncio.sleep(0.5)
+            now = (progress_state["percent"], progress_state["stage"])
+            if now != last and not future.done():
+                last = now
+                yield {"type": "progress", "percent": now[0], "stage": now[1]}
+        result = await future
+    finally:
+        if not future.done():
+            cancel_event.set()
     result["type"] = "result"
     yield result

@@ -1,4 +1,6 @@
+import asyncio
 import math
+import threading
 
 import cv2
 import numpy as np
@@ -75,7 +77,7 @@ def moving_patch_video(tmp_path):
 
 
 def test_video_range_end_to_end(moving_patch_video):
-    result = m._generate_sync(moving_patch_video, {"start": 2000, "end": 6500}, False, None)
+    result = m._generate_sync(moving_patch_video, {"start": 2000, "end": 6500}, False, None, threading.Event())
     assert result["success"], result
     actions = result["actions"]
     assert actions[0]["at"] >= 2000 and actions[-1]["at"] <= 6500
@@ -86,12 +88,38 @@ def test_video_range_end_to_end(moving_patch_video):
 
 
 def test_bad_range_is_rejected(moving_patch_video):
-    assert not m._generate_sync(moving_patch_video, {"start": 3000}, False, None)["success"]
-    assert not m._generate_sync(moving_patch_video, {"start": 3000, "end": 3000}, False, None)["success"]
+    assert not m._generate_sync(moving_patch_video, {"start": 3000}, False, None, threading.Event())["success"]
+    assert not m._generate_sync(moving_patch_video, {"start": 3000, "end": 3000}, False, None, threading.Event())["success"]
 
 
-def test_cancel_stops_the_job(moving_patch_video, monkeypatch):
-    real_set = m._cancel_event.clear
-    monkeypatch.setattr(m._cancel_event, "clear", lambda: (real_set(), m._cancel_event.set()))
-    result = m._generate_sync(moving_patch_video, None, False, None)
-    assert result.get("cancelled")
+def test_cancel_stops_the_job(moving_patch_video):
+    stop = threading.Event()
+    stop.set()
+    assert m._generate_sync(moving_patch_video, None, False, None, stop).get("cancelled")
+
+
+def test_cancelling_the_task_stops_only_its_own_job(monkeypatch):
+    started = threading.Event()
+
+    def slow(video_path, time_range, invert, progress_state, cancel_event):
+        started.set()
+        cancel_event.wait(5)
+        return {"success": False, "cancelled": cancel_event.is_set()}
+
+    monkeypatch.setattr(m, "_generate_sync", slow)
+
+    async def main():
+        mine, other = threading.Event(), threading.Event()
+
+        async def drain():
+            async for _ in m.generate_motion_script_with_progress("a.mp4", cancel_event=mine):
+                pass
+
+        task = asyncio.create_task(drain())
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return mine.is_set(), other.is_set()
+
+    assert asyncio.run(main()) == (True, False)
