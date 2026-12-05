@@ -23,7 +23,7 @@ from .video_stitcher import start_stitch_background, get_stitch_progress, cancel
 from .audio_analyzer import cancel_audio_analysis
 from .thumbnail_cache import cancel_pregeneration
 from .settings import get_video_folders, get_settings, update_settings, add_video_folder, remove_video_folder
-from .streaming import STREAM_PATH_PREFIX, STREAM_START_PATH, get_stream, open_stream, relay, relay_segment
+from .streaming import STREAM_PATH_PREFIX, STREAM_START_PATH, get_stream, open_stream, probe_stream, relay, relay_segment
 from .url_loader import start_download as ytdlp_start_download, fetch_video_info as ytdlp_fetch_video_info, get_active_downloads as ytdlp_get_active_downloads
 from .updater import check_for_update, get_cached_update, get_update_status, start_update
 from .video_library import (
@@ -354,6 +354,9 @@ async def stream_video_endpoint(path: str, request: Request):
     return await stream_video(path, request)
 
 
+STREAM_FAILED_TEXT = "Could not load this video"
+
+
 class StartStreamRequest(BaseModel):
     url: str
 
@@ -362,14 +365,15 @@ class StartStreamRequest(BaseModel):
 async def start_stream_endpoint(req: StartStreamRequest, request: Request):
     try:
         stream = await open_stream(req.url.strip())
+        await probe_stream(stream)
     except OSError as e:
         logger.warning("Could not start yt-dlp: %s", e)
-        return JSONResponse(status_code=502, content={"error": "Could not start yt-dlp", "code": "RESOLVE_FAILED"})
+        return JSONResponse(status_code=502, content={"error": STREAM_FAILED_TEXT, "code": "RESOLVE_FAILED"})
     except ValueError as e:
         if str(e) == "UNSUPPORTED_SITE":
             return JSONResponse(status_code=400, content={"error": "Unsupported site", "code": "UNSUPPORTED_SITE"})
         logger.warning("Stream resolve failed: %s", e)
-        return JSONResponse(status_code=502, content={"error": str(e), "code": "RESOLVE_FAILED"})
+        return JSONResponse(status_code=502, content={"error": STREAM_FAILED_TEXT, "code": "RESOLVE_FAILED"})
 
     port = request.url.port or DEFAULT_PORT
     return JSONResponse(content={"stream_url": f"http://127.0.0.1:{port}{STREAM_PATH_PREFIX}{stream.id}"})

@@ -30,7 +30,7 @@ VIDEO_SITES = (
 )
 
 _FORMAT = (
-    "best[protocol^=http][height<=?720][vcodec!=?none][acodec!=?none]"
+    "best[protocol^=http][protocol!*=dash][height<=?720][vcodec!=?none][acodec!=?none]"
     "/best[height<=?720][vcodec!=?none][acodec!=?none]"
     "/best[vcodec!=?none][acodec!=?none]"
 )
@@ -313,6 +313,21 @@ async def _relay(stream, url_of, range_header, playlist, refresh):
 
     headers = _response_headers(upstream.headers, ("Content-Range", "Content-Length"))
     return StreamingResponse(_chunks(upstream), status_code=upstream.status, headers=headers)
+
+
+async def probe_stream(stream: Stream) -> None:
+    try:
+        if stream.is_hls:
+            upstream = await _open_upstream(stream, lambda: stream.media_url, None, True)
+            await asyncio.to_thread(_read_text, upstream)
+        else:
+            upstream = await _open_upstream(stream, lambda: stream.media_url, "bytes=0-0", True)
+            upstream.close()
+    except HTTPError as e:
+        e.close()
+        raise ValueError(f"Upstream answered {e.code}") from e
+    except (OSError, http.client.HTTPException) as e:
+        raise ValueError(f"Upstream failed: {type(e).__name__}") from e
 
 
 async def relay(stream: Stream, range_header: str | None) -> Response:
