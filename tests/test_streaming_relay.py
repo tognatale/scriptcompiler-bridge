@@ -1,7 +1,7 @@
 import asyncio
 import http.client
+import socket
 import threading
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -333,7 +333,16 @@ def test_part_403_does_not_resolve_again(upstream, monkeypatch):
     assert len(upstream.requests) == 1
 
 
-def test_relay_ignores_system_proxy():
-    proxies = [h for h in streaming._opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
-    assert proxies
-    assert all(h.proxies == {} for h in proxies)
+def test_relay_ignores_system_proxy(upstream, monkeypatch):
+    with socket.socket() as dead:
+        dead.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{dead.getsockname()[1]}"
+        for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+            monkeypatch.setenv(name, proxy)
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(streaming, "_opener", streaming._build_opener())
+        response, body = call(streaming.relay(make_stream(upstream.url), "bytes=0-9"))
+    assert response.status_code == 206
+    assert body == DATA[:10]
+    assert len(upstream.requests) == 1

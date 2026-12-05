@@ -236,9 +236,13 @@ class _CheckedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_CheckedHTTPSConnection, req, context=self._context)
 
 
-_opener = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}), _CheckedRedirects, _CheckedHTTPHandler, _CheckedHTTPSHandler,
-)
+def _build_opener():
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _CheckedRedirects, _CheckedHTTPHandler, _CheckedHTTPSHandler,
+    )
+
+
+_opener = _build_opener()
 
 
 def _urlopen(url, headers, range_header):
