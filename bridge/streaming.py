@@ -28,9 +28,9 @@ VIDEO_SITES = (
 )
 
 _FORMAT = (
-    "best[vcodec!=none][acodec!=none][ext=mp4][height<=720]"
-    "/best[vcodec!=none][acodec!=none][height<=720]"
-    "/best[vcodec!=none][acodec!=none]"
+    "best[protocol^=http][height<=?720][vcodec!=?none][acodec!=?none]"
+    "/best[height<=?720][vcodec!=?none][acodec!=?none]"
+    "/best[vcodec!=?none][acodec!=?none]"
 )
 _RESOLVE_TIMEOUT = 30.0
 _UPSTREAM_TIMEOUT = 20

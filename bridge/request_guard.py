@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 _ORIGIN_RE = re.compile(CORS_ALLOW_ORIGIN_REGEX)
 _STREAM_ONLY_RE = re.compile(FUNSCRIPTED_ORIGIN_REGEX)
 _STREAM_ONLY_PATHS = ("/health", "/capabilities")
+_PNA_REQUEST = "access-control-request-private-network"
 _ANY_HOST = {"0.0.0.0", "::"}
 _allowed_hosts = {"127.0.0.1", "localhost"}
 
@@ -77,7 +78,8 @@ class RequestGuard:
             or (is_stream_only_origin(origin) and _is_stream_route(scope))
         )
         if is_allowed_host(host) and origin_ok:
-            if origin is not None and headers.get("access-control-request-private-network") == "true":
+            if origin is not None and _PNA_REQUEST in headers:
+                scope = {**scope, "headers": [(k, v) for k, v in scope["headers"] if k.lower() != _PNA_REQUEST.encode()]}
                 send = _allow_private_network(send)
             await self.app(scope, receive, send)
             return
