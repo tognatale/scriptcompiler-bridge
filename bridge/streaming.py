@@ -122,6 +122,8 @@ async def refresh_stream(stream: Stream) -> Stream:
         raise ValueError("No playable format found")
     stream.media_url = media_url
     stream.headers = {str(k): str(v) for k, v in (info.get("http_headers") or {}).items()}
+    if not any(k.lower() == "referer" for k in stream.headers):
+        stream.headers["Referer"] = f"https://{urlparse(stream.page_url).hostname}/"
     stream.is_hls = "m3u8" in (info.get("protocol") or "")
     stream.expires_at = _expires_at(media_url)
     logger.info("Resolved stream %s (hls=%s)", stream.id, stream.is_hls)
@@ -192,7 +194,33 @@ class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_opener = urllib.request.build_opener(_CheckedRedirects)
+class _PeerChecked:
+    def connect(self):
+        super().connect()
+        if not _is_public_address(ipaddress.ip_address(self.sock.getpeername()[0])):
+            self.sock.close()
+            raise ValueError("Upstream address not allowed")
+
+
+class _CheckedHTTPConnection(_PeerChecked, http.client.HTTPConnection):
+    pass
+
+
+class _CheckedHTTPSConnection(_PeerChecked, http.client.HTTPSConnection):
+    pass
+
+
+class _CheckedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_CheckedHTTPConnection, req)
+
+
+class _CheckedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_CheckedHTTPSConnection, req, context=self._context)
+
+
+_opener = urllib.request.build_opener(_CheckedRedirects, _CheckedHTTPHandler, _CheckedHTTPSHandler)
 
 
 def _urlopen(url, headers, range_header):
@@ -230,6 +258,12 @@ def _safe_type(value):
     return kind if kind.startswith(("video/", "audio/")) or kind in _SAFE_TYPES else "application/octet-stream"
 
 
+def _response_headers(upstream_headers, names):
+    headers = {**_SAFE_HEADERS, "Accept-Ranges": "bytes", "Content-Type": _safe_type(upstream_headers.get("Content-Type"))}
+    headers.update({name: upstream_headers[name] for name in names if upstream_headers.get(name)})
+    return headers
+
+
 def _is_playlist(upstream):
     content_type = (upstream.headers.get("Content-Type") or "").lower()
     return "mpegurl" in content_type or urlparse(upstream.url).path.endswith(".m3u8")
@@ -242,15 +276,17 @@ async def _relay(stream, url_of, range_header, playlist):
             text = await asyncio.to_thread(_read_text, upstream)
             body = rewrite_playlist(text, upstream.url, stream, f"{STREAM_PATH_PREFIX}{stream.id}")
             return Response(body, media_type=_PLAYLIST_TYPE, headers=_SAFE_HEADERS)
+    except HTTPError as e:
+        e.close()
+        logger.warning("Stream %s upstream answered %s", stream.id, e.code)
+        if 400 <= e.code < 500 and e.code not in (403, 410):
+            return Response(status_code=e.code, headers=_response_headers(e.headers, ("Content-Range",)))
+        return Response(status_code=502)
     except (OSError, ValueError, http.client.HTTPException) as e:
-        logger.warning("Stream %s upstream failed: %s %s", stream.id, type(e).__name__, getattr(e, "code", ""))
+        logger.warning("Stream %s upstream failed: %s", stream.id, type(e).__name__)
         return Response(status_code=502)
 
-    headers = {**_SAFE_HEADERS, "Accept-Ranges": "bytes", "Content-Type": _safe_type(upstream.headers.get("Content-Type"))}
-    for name in ("Content-Range", "Content-Length"):
-        value = upstream.headers.get(name)
-        if value:
-            headers[name] = value
+    headers = _response_headers(upstream.headers, ("Content-Range", "Content-Length"))
     return StreamingResponse(_chunks(upstream), status_code=upstream.status, headers=headers)
 
 

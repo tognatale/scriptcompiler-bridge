@@ -45,6 +45,13 @@ def upstream(monkeypatch):
             if range_header:
                 first, last = range_header.removeprefix("bytes=").split("-")
                 start = int(first)
+                if start >= len(DATA):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(DATA)}")
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 end = int(last) if last else len(DATA) - 1
                 body = DATA[start:end + 1]
                 self.send_response(206)
@@ -255,3 +262,47 @@ def test_unsafe_content_type_becomes_octet_stream(upstream):
     assert response.headers["content-type"] == "application/octet-stream"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-security-policy"] == "sandbox; default-src 'none'"
+
+
+def test_default_referer_is_the_page_origin(upstream, monkeypatch):
+    infos = [
+        {"url": upstream.url, "http_headers": {"User-Agent": "UA"}, "protocol": "https"},
+        {"url": upstream.url, "http_headers": {"Referer": "https://www.redtube.com/own"}, "protocol": "https"},
+    ]
+
+    async def fake_resolve(page_url):
+        return infos.pop(0)
+
+    monkeypatch.setattr(streaming, "_resolve", fake_resolve)
+    stream = asyncio.run(streaming.open_stream("https://www.redtube.com/123456"))
+    call(streaming.relay(stream, "bytes=0-9"))
+    assert upstream.requests[-1].get("Referer") == "https://www.redtube.com/"
+
+    asyncio.run(streaming.refresh_stream(stream))
+    call(streaming.relay(stream, "bytes=0-9"))
+    assert upstream.requests[-1].get("Referer") == "https://www.redtube.com/own"
+
+
+def test_range_past_end_passes_416(upstream, monkeypatch):
+    refreshes = []
+
+    async def refresh(stream):
+        refreshes.append(stream.id)
+        return stream
+
+    monkeypatch.setattr(streaming, "refresh_stream", refresh)
+    response, body = call(streaming.relay(make_stream(upstream.url), "bytes=52428800-"))
+    assert response.status_code == 416
+    assert response.headers["content-range"] == "bytes */1048576"
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert body == b""
+    assert refreshes == []
+
+
+def test_peer_address_is_checked_after_connect(upstream, monkeypatch):
+    monkeypatch.setattr(streaming, "_is_public_address", REAL_ADDRESS_CHECK)
+    monkeypatch.setattr(streaming, "_check_upstream", lambda url: None)
+    response, _ = call(streaming.relay(make_stream(upstream.url), None))
+    assert response.status_code == 502
+    assert upstream.requests == []
