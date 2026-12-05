@@ -362,7 +362,10 @@ class StartStreamRequest(BaseModel):
 async def start_stream_endpoint(req: StartStreamRequest, request: Request):
     try:
         stream = await open_stream(req.url.strip())
-    except (ValueError, OSError) as e:
+    except OSError as e:
+        logger.warning("Could not start yt-dlp: %s", e)
+        return JSONResponse(status_code=502, content={"error": "Could not start yt-dlp", "code": "RESOLVE_FAILED"})
+    except ValueError as e:
         if str(e) == "UNSUPPORTED_SITE":
             return JSONResponse(status_code=400, content={"error": "Unsupported site", "code": "UNSUPPORTED_SITE"})
         logger.warning("Stream resolve failed: %s", e)

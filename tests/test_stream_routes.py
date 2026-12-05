@@ -49,3 +49,14 @@ def test_start_stream_resolve_failed(client, monkeypatch):
 def test_stream_unknown_id_404(client):
     assert client.get(f"{STREAM_PATH_PREFIX}nope", headers=FUNSCRIPTED).status_code == 404
     assert client.get(f"{STREAM_PATH_PREFIX}nope/0", headers=FUNSCRIPTED).status_code == 404
+
+
+def test_start_stream_spawn_error_hides_path(client, monkeypatch):
+    async def fake_resolve(page_url):
+        raise FileNotFoundError(2, "No such file or directory", "/Users/someone/.scriptcompiler-bridge/bin/yt-dlp")
+
+    monkeypatch.setattr(streaming, "_resolve", fake_resolve)
+    response = client.post(STREAM_START_PATH, json={"url": PAGE}, headers=FUNSCRIPTED)
+    assert response.status_code == 502
+    assert response.json() == {"error": "Could not start yt-dlp", "code": "RESOLVE_FAILED"}
+    assert "/Users/" not in response.text

@@ -1,6 +1,7 @@
 import asyncio
 import http.client
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -306,3 +307,33 @@ def test_peer_address_is_checked_after_connect(upstream, monkeypatch):
     response, _ = call(streaming.relay(make_stream(upstream.url), None))
     assert response.status_code == 502
     assert upstream.requests == []
+
+
+def test_playlist_larger_than_cap_is_refused(upstream, monkeypatch):
+    assert streaming._MAX_PLAYLIST_BYTES == 8 * 1024 * 1024
+    monkeypatch.setattr(streaming, "_MAX_PLAYLIST_BYTES", 1000)
+    response, _ = call(streaming.relay(make_stream(upstream.url, is_hls=True), None))
+    assert response.status_code == 502
+
+
+def test_part_403_does_not_resolve_again(upstream, monkeypatch):
+    refreshes = []
+
+    async def refresh(stream):
+        refreshes.append(stream.id)
+        return stream
+
+    monkeypatch.setattr(streaming, "refresh_stream", refresh)
+    stream = make_stream("https://cdn.example/hls/v.m3u8", is_hls=True)
+    stream.segments = [upstream.url]
+    upstream.forbid = 1
+    response, _ = call(streaming.relay_segment(stream, 0, None))
+    assert response.status_code == 502
+    assert refreshes == []
+    assert len(upstream.requests) == 1
+
+
+def test_relay_ignores_system_proxy():
+    proxies = [h for h in streaming._opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert proxies
+    assert all(h.proxies == {} for h in proxies)

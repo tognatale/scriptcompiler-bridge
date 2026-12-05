@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,6 +22,8 @@ def fresh_grants(monkeypatch):
 @pytest.fixture(autouse=True)
 def fresh_streams(monkeypatch):
     monkeypatch.setattr(streaming, "_streams", {})
+    monkeypatch.setattr(streaming, "_pending", {})
+    monkeypatch.setattr(streaming, "_resolve_slots", asyncio.Semaphore(streaming._MAX_RESOLVES))
 
 
 @pytest.fixture

@@ -39,6 +39,8 @@ _UPSTREAM_TIMEOUT = 20
 _CHUNK_SIZE = 256 * 1024
 _MAX_STREAMS = 50
 _MAX_SEGMENTS = 20000
+_MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
+_MAX_RESOLVES = 2
 _PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 _SAFE_TYPES = ("application/vnd.apple.mpegurl", "application/x-mpegurl", "video/mp2t", "application/octet-stream")
 _SAFE_HEADERS = {
@@ -61,6 +63,8 @@ class Stream:
 
 
 _streams: dict[str, Stream] = {}
+_pending: dict[str, asyncio.Task] = {}
+_resolve_slots = asyncio.Semaphore(_MAX_RESOLVES)
 
 
 def is_supported_page(url: str) -> bool:
@@ -85,6 +89,7 @@ async def _resolve(page_url: str) -> dict:
         ytdlp,
         "--dump-json",
         "--no-playlist",
+        "--ies", "default,-generic",
         *_impersonate_args(),
         "-f", _FORMAT,
         page_url,
@@ -116,7 +121,8 @@ def _expires_at(media_url):
 
 
 async def refresh_stream(stream: Stream) -> Stream:
-    info = await _resolve(stream.page_url)
+    async with _resolve_slots:
+        info = await _resolve(stream.page_url)
     media_url = info.get("url")
     if not media_url:
         raise ValueError("No playable format found")
@@ -131,19 +137,29 @@ async def refresh_stream(stream: Stream) -> Stream:
     return stream
 
 
+async def _start(page_url, stream):
+    if stream is not None:
+        return await refresh_stream(stream)
+    stream = Stream(secrets.token_urlsafe(12), page_url, "", {}, False, 0.0)
+    await refresh_stream(stream)
+    _streams[stream.id] = stream
+    while len(_streams) > _MAX_STREAMS:
+        del _streams[next(iter(_streams))]
+    return stream
+
+
 async def open_stream(page_url: str) -> Stream:
     if not is_supported_page(page_url):
         raise ValueError("UNSUPPORTED_SITE")
     stream = next((s for s in _streams.values() if s.page_url == page_url), None)
-    if stream is None:
-        stream = Stream(secrets.token_urlsafe(12), page_url, "", {}, False, 0.0)
-        await refresh_stream(stream)
-        _streams[stream.id] = stream
-        while len(_streams) > _MAX_STREAMS:
-            del _streams[next(iter(_streams))]
-    elif time.time() >= stream.expires_at:
-        await refresh_stream(stream)
-    return stream
+    if stream is not None and time.time() < stream.expires_at:
+        return stream
+    task = _pending.get(page_url)
+    if task is None:
+        task = asyncio.create_task(_start(page_url, stream))
+        _pending[page_url] = task
+        task.add_done_callback(lambda _: _pending.pop(page_url, None))
+    return await asyncio.shield(task)
 
 
 def get_stream(stream_id: str) -> Stream | None:
@@ -220,7 +236,9 @@ class _CheckedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_CheckedHTTPSConnection, req, context=self._context)
 
 
-_opener = urllib.request.build_opener(_CheckedRedirects, _CheckedHTTPHandler, _CheckedHTTPSHandler)
+_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _CheckedRedirects, _CheckedHTTPHandler, _CheckedHTTPSHandler,
+)
 
 
 def _urlopen(url, headers, range_header):
@@ -231,12 +249,12 @@ def _urlopen(url, headers, range_header):
     return _opener.open(urllib.request.Request(url, headers=request_headers), timeout=_UPSTREAM_TIMEOUT)
 
 
-async def _open_upstream(stream, url_of, range_header):
+async def _open_upstream(stream, url_of, range_header, refresh):
     try:
         return await asyncio.to_thread(_urlopen, url_of(), stream.headers, range_header)
     except HTTPError as e:
         e.close()
-        if e.code not in (403, 410):
+        if not refresh or e.code not in (403, 410):
             raise
     await refresh_stream(stream)
     return await asyncio.to_thread(_urlopen, url_of(), stream.headers, range_header)
@@ -244,7 +262,10 @@ async def _open_upstream(stream, url_of, range_header):
 
 def _read_text(upstream):
     with upstream:
-        return upstream.read().decode("utf-8-sig", errors="replace")
+        data = upstream.read(_MAX_PLAYLIST_BYTES + 1)
+    if len(data) > _MAX_PLAYLIST_BYTES:
+        raise ValueError("Playlist too large")
+    return data.decode("utf-8-sig", errors="replace")
 
 
 def _chunks(upstream):
@@ -269,9 +290,9 @@ def _is_playlist(upstream):
     return "mpegurl" in content_type or urlparse(upstream.url).path.endswith(".m3u8")
 
 
-async def _relay(stream, url_of, range_header, playlist):
+async def _relay(stream, url_of, range_header, playlist, refresh):
     try:
-        upstream = await _open_upstream(stream, url_of, None if playlist else range_header)
+        upstream = await _open_upstream(stream, url_of, None if playlist else range_header, refresh)
         if playlist or _is_playlist(upstream):
             text = await asyncio.to_thread(_read_text, upstream)
             body = rewrite_playlist(text, upstream.url, stream, f"{STREAM_PATH_PREFIX}{stream.id}")
@@ -291,10 +312,10 @@ async def _relay(stream, url_of, range_header, playlist):
 
 
 async def relay(stream: Stream, range_header: str | None) -> Response:
-    return await _relay(stream, lambda: stream.media_url, range_header, stream.is_hls)
+    return await _relay(stream, lambda: stream.media_url, range_header, playlist=stream.is_hls, refresh=True)
 
 
 async def relay_segment(stream: Stream, index: int, range_header: str | None) -> Response:
     if not 0 <= index < len(stream.segments):
         return Response(status_code=404)
-    return await _relay(stream, lambda: stream.segments[index], range_header, False)
+    return await _relay(stream, lambda: stream.segments[index], range_header, playlist=False, refresh=False)
