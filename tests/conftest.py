@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from bridge import grants, server, settings
+from bridge import grants, server, settings, streaming
 
 
 @pytest.fixture(autouse=True)
@@ -15,6 +15,11 @@ def settings_file(tmp_path, monkeypatch):
 def fresh_grants(monkeypatch):
     monkeypatch.setattr(grants, "_readable", set())
     monkeypatch.setattr(grants, "_writable", set())
+
+
+@pytest.fixture(autouse=True)
+def fresh_streams(monkeypatch):
+    monkeypatch.setattr(streaming, "_streams", {})
 
 
 @pytest.fixture

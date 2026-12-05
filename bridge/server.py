@@ -12,7 +12,7 @@ from typing import Optional
 
 from urllib.parse import quote as url_encode
 
-from .config import BRIDGE_VERSION, BRIDGE_NAME, CORS_ALLOW_ORIGIN_REGEX, DEFAULT_PORT, DIALOG_EXECUTOR, EXECUTOR, FUNSCRIPT_EXTENSIONS
+from .config import BRIDGE_VERSION, BRIDGE_NAME, CORS_ALLOW_ORIGIN_REGEX, DEFAULT_PORT, DIALOG_EXECUTOR, EXECUTOR, FUNSCRIPT_EXTENSIONS, FUNSCRIPTED_ORIGIN_REGEX
 from .request_guard import RequestGuard
 from .tracker_bridge import TrackerBridge
 from .file_handler import open_video_dialog, open_audio_dialog, open_funscript_dialog, save_funscript_dialog, write_funscript
@@ -23,6 +23,7 @@ from .video_stitcher import start_stitch_background, get_stitch_progress, cancel
 from .audio_analyzer import cancel_audio_analysis
 from .thumbnail_cache import cancel_pregeneration
 from .settings import get_video_folders, get_settings, update_settings, add_video_folder, remove_video_folder
+from .streaming import STREAM_PATH_PREFIX, STREAM_START_PATH, get_stream, open_stream, relay, relay_segment
 from .url_loader import start_download as ytdlp_start_download, fetch_video_info as ytdlp_fetch_video_info, get_active_downloads as ytdlp_get_active_downloads
 from .updater import check_for_update, get_cached_update, get_update_status, start_update
 from .video_library import (
@@ -48,7 +49,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=CORS_ALLOW_ORIGIN_REGEX,
+    allow_origin_regex=f"{CORS_ALLOW_ORIGIN_REGEX}|{FUNSCRIPTED_ORIGIN_REGEX}",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -105,7 +106,7 @@ async def health():
 
 @app.get("/capabilities")
 async def capabilities():
-    caps = ["files", "scenes", "tracking", "audio_analysis", "folders", "motion_script"]
+    caps = ["files", "scenes", "tracking", "audio_analysis", "folders", "motion_script", "stream"]
     if get_video_folders():
         caps.append("local_videos")
     return {
@@ -351,6 +352,40 @@ async def fetch_info_endpoint(req: FetchInfoRequest):
 @app.get("/videos/stream")
 async def stream_video_endpoint(path: str, request: Request):
     return await stream_video(path, request)
+
+
+class StartStreamRequest(BaseModel):
+    url: str
+
+
+@app.post(STREAM_START_PATH)
+async def start_stream_endpoint(req: StartStreamRequest, request: Request):
+    try:
+        stream = await open_stream(req.url.strip())
+    except (ValueError, OSError) as e:
+        if str(e) == "UNSUPPORTED_SITE":
+            return JSONResponse(status_code=400, content={"error": "Unsupported site", "code": "UNSUPPORTED_SITE"})
+        logger.warning("Stream resolve failed: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e), "code": "RESOLVE_FAILED"})
+
+    port = request.url.port or DEFAULT_PORT
+    return JSONResponse(content={"stream_url": f"http://127.0.0.1:{port}{STREAM_PATH_PREFIX}{stream.id}"})
+
+
+@app.get(STREAM_PATH_PREFIX + "{stream_id}")
+async def relay_stream_endpoint(stream_id: str, request: Request):
+    stream = get_stream(stream_id)
+    if stream is None:
+        return JSONResponse(status_code=404, content={"error": "Stream not found"})
+    return await relay(stream, request.headers.get("range"))
+
+
+@app.get(STREAM_PATH_PREFIX + "{stream_id}/{index}")
+async def relay_segment_endpoint(stream_id: str, index: int, request: Request):
+    stream = get_stream(stream_id)
+    if stream is None:
+        return JSONResponse(status_code=404, content={"error": "Stream not found"})
+    return await relay_segment(stream, index, request.headers.get("range"))
 
 
 @app.get("/videos/active-downloads")

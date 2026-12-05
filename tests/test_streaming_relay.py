@@ -1,0 +1,168 @@
+import asyncio
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from starlette.responses import StreamingResponse
+
+from bridge import streaming
+
+DATA = bytes(range(256)) * 4096
+
+
+class Upstream:
+    def __init__(self):
+        self.forbid = 0
+        self.requests = []
+        self.url = ""
+
+
+@pytest.fixture
+def upstream():
+    state = Upstream()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            state.requests.append(self.headers)
+            if state.forbid:
+                state.forbid -= 1
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            range_header = self.headers.get("Range")
+            if range_header:
+                first, last = range_header.removeprefix("bytes=").split("-")
+                start = int(first)
+                end = int(last) if last else len(DATA) - 1
+                body = DATA[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
+            else:
+                body = DATA
+                self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{httpd.server_port}/v.mp4"
+    yield state
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def make_stream(media_url, headers=None, is_hls=False):
+    return streaming.Stream(
+        id="s1",
+        page_url="https://www.pornhub.com/view_video.php?viewkey=a",
+        media_url=media_url,
+        headers=headers or {},
+        is_hls=is_hls,
+        expires_at=4102444800.0,
+        segments=[],
+    )
+
+
+def call(coro):
+    async def go():
+        response = await coro
+        if isinstance(response, StreamingResponse):
+            body = b"".join([chunk async for chunk in response.body_iterator])
+        else:
+            body = response.body
+        return response, body
+
+    return asyncio.run(go())
+
+
+def test_relay_full(upstream):
+    response, body = call(streaming.relay(make_stream(upstream.url), None))
+    assert response.status_code == 200
+    assert body == DATA
+    assert response.headers["accept-ranges"] == "bytes"
+
+
+def test_relay_range(upstream):
+    response, body = call(streaming.relay(make_stream(upstream.url), "bytes=100-199"))
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 100-199/1048576"
+    assert body == DATA[100:200]
+    assert len(body) == 100
+
+
+def test_relay_reresolves_once_on_403(upstream, monkeypatch):
+    refreshes = []
+
+    async def refresh(stream):
+        refreshes.append(stream.id)
+        return stream
+
+    monkeypatch.setattr(streaming, "refresh_stream", refresh)
+    stream = make_stream(upstream.url)
+
+    upstream.forbid = 1
+    response, body = call(streaming.relay(stream, "bytes=0-99"))
+    assert response.status_code == 206
+    assert body == DATA[:100]
+    assert len(refreshes) == 1
+
+    refreshes.clear()
+    upstream.forbid = 2
+    response, _ = call(streaming.relay(stream, "bytes=0-99"))
+    assert response.status_code == 502
+    assert len(refreshes) == 1
+
+
+def test_relay_passes_headers(upstream):
+    stream = make_stream(upstream.url, headers={"Referer": "https://www.pornhub.com/"})
+    call(streaming.relay(stream, "bytes=0-9"))
+    assert upstream.requests[-1].get("Referer") == "https://www.pornhub.com/"
+    assert upstream.requests[-1].get("Range") == "bytes=0-9"
+
+
+MASTER = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlow/index.m3u8\n"
+MEDIA = (
+    "#EXTM3U\n"
+    "#EXT-X-TARGETDURATION:10\n"
+    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+    "#EXTINF:10,\n"
+    "seg0.ts\n"
+    "#EXTINF:10,\n"
+    "seg1.ts\n"
+    "#EXT-X-ENDLIST\n"
+)
+
+
+def test_rewrite_playlist():
+    stream = make_stream("https://cdn.example/hls/master.m3u8", is_hls=True)
+    master = streaming.rewrite_playlist(MASTER, "https://cdn.example/hls/master.m3u8", stream, "/p")
+    media = streaming.rewrite_playlist(MEDIA, "https://cdn.example/hls/low/index.m3u8", stream, "/p")
+    assert master.splitlines() == ["#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=1000000", "/p/0"]
+    assert media.splitlines() == [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        '#EXT-X-KEY:METHOD=AES-128,URI="/p/1"',
+        "#EXTINF:10,",
+        "/p/2",
+        "#EXTINF:10,",
+        "/p/3",
+        "#EXT-X-ENDLIST",
+    ]
+    assert stream.segments == [
+        "https://cdn.example/hls/low/index.m3u8",
+        "https://cdn.example/hls/low/key.bin",
+        "https://cdn.example/hls/low/seg0.ts",
+        "https://cdn.example/hls/low/seg1.ts",
+    ]
+    assert "cdn.example" not in master + media
+
+
+def test_segment_out_of_range():
+    response, _ = call(streaming.relay_segment(make_stream("https://cdn.example/v.m3u8", is_hls=True), 99, None))
+    assert response.status_code == 404

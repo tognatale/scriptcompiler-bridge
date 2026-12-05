@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 
-BRIDGE_VERSION = "1.5.0"
+BRIDGE_VERSION = "1.6.0"
 BRIDGE_NAME = "ScriptCompiler Bridge"
 GITHUB_REPO = "telemacy/scriptcompiler-bridge"
 
@@ -10,6 +10,7 @@ DEFAULT_HOST = "127.0.0.1"
 EDITOR_URL = "https://scriptcompiler.com"
 
 CORS_ALLOW_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://(.*\.)?scriptcompiler\.com$"
+FUNSCRIPTED_ORIGIN_REGEX = r"^https://(www\.)?funscripted\.com$"
 
 VIDEO_EXTENSIONS = ["mp4", "webm", "mkv", "avi", "mov", "wmv", "flv", "m4v"]
 AUDIO_EXTENSIONS = ["mp3", "wav", "ogg", "flac", "aac", "m4a", "wma", "opus"]
