@@ -1,9 +1,11 @@
 import asyncio
 import http.client
+import ipaddress
 import json
 import logging
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -36,7 +38,14 @@ _RESOLVE_TIMEOUT = 30.0
 _UPSTREAM_TIMEOUT = 20
 _CHUNK_SIZE = 256 * 1024
 _MAX_STREAMS = 50
+_MAX_SEGMENTS = 20000
 _PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
+_SAFE_TYPES = ("application/vnd.apple.mpegurl", "application/x-mpegurl", "video/mp2t", "application/octet-stream")
+_SAFE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+}
 _URI_ATTR = re.compile(r'URI="([^"]*)"')
 
 
@@ -144,10 +153,10 @@ def rewrite_playlist(text: str, base_url: str, stream: Stream, local_prefix: str
 
     def local(uri):
         url = urljoin(base_url, uri.strip())
-        if url not in known:
+        if url not in known and len(stream.segments) < _MAX_SEGMENTS:
             known[url] = len(stream.segments)
             stream.segments.append(url)
-        return f"{local_prefix}/{known[url]}"
+        return f"{local_prefix}/{known.get(url, _MAX_SEGMENTS)}"
 
     lines = []
     for line in text.splitlines():
@@ -159,13 +168,39 @@ def rewrite_playlist(text: str, base_url: str, stream: Stream, local_prefix: str
     return "\n".join(lines) + "\n"
 
 
-def _urlopen(url, headers, range_header):
-    if urlparse(url).scheme not in ("http", "https"):
+def _is_public_address(ip):
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_global and not (
+        ip.is_loopback or ip.is_private or ip.is_link_local
+        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    )
+
+
+def _check_upstream(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Upstream URL is not http")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    for *_, address in socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM):
+        if not _is_public_address(ipaddress.ip_address(address[0])):
+            raise ValueError("Upstream address not allowed")
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_upstream(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_CheckedRedirects)
+
+
+def _urlopen(url, headers, range_header):
+    _check_upstream(url)
     request_headers = dict(headers)
     if range_header:
         request_headers["Range"] = range_header
-    return urllib.request.urlopen(urllib.request.Request(url, headers=request_headers), timeout=_UPSTREAM_TIMEOUT)
+    return _opener.open(urllib.request.Request(url, headers=request_headers), timeout=_UPSTREAM_TIMEOUT)
 
 
 async def _open_upstream(stream, url_of, range_header):
@@ -190,6 +225,11 @@ def _chunks(upstream):
             yield chunk
 
 
+def _safe_type(value):
+    kind = (value or "").split(";")[0].strip().lower()
+    return kind if kind.startswith(("video/", "audio/")) or kind in _SAFE_TYPES else "application/octet-stream"
+
+
 def _is_playlist(upstream):
     content_type = (upstream.headers.get("Content-Type") or "").lower()
     return "mpegurl" in content_type or urlparse(upstream.url).path.endswith(".m3u8")
@@ -201,13 +241,13 @@ async def _relay(stream, url_of, range_header, playlist):
         if playlist or _is_playlist(upstream):
             text = await asyncio.to_thread(_read_text, upstream)
             body = rewrite_playlist(text, upstream.url, stream, f"{STREAM_PATH_PREFIX}{stream.id}")
-            return Response(body, media_type=_PLAYLIST_TYPE, headers={"Cache-Control": "no-cache"})
+            return Response(body, media_type=_PLAYLIST_TYPE, headers=_SAFE_HEADERS)
     except (OSError, ValueError, http.client.HTTPException) as e:
         logger.warning("Stream %s upstream failed: %s %s", stream.id, type(e).__name__, getattr(e, "code", ""))
         return Response(status_code=502)
 
-    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
-    for name in ("Content-Range", "Content-Length", "Content-Type"):
+    headers = {**_SAFE_HEADERS, "Accept-Ranges": "bytes", "Content-Type": _safe_type(upstream.headers.get("Content-Type"))}
+    for name in ("Content-Range", "Content-Length"):
         value = upstream.headers.get(name)
         if value:
             headers[name] = value
