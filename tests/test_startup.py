@@ -166,3 +166,53 @@ def test_hand_over_to_an_old_bridge_says_to_quit_it(tmp_path):
         assert "too old" in error
     finally:
         server.shutdown()
+
+
+def _no_default_ca(monkeypatch, cafile=None):
+    import ssl
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: SimpleNamespace(cafile=cafile))
+
+
+def test_mac_without_root_certificates_uses_the_system_file(monkeypatch, tmp_path):
+    import os
+
+    import bridge
+
+    ca_file = tmp_path / "cert.pem"
+    ca_file.write_text("")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    _no_default_ca(monkeypatch)
+
+    bridge.use_system_ca_file("darwin", str(ca_file))
+
+    assert os.environ["SSL_CERT_FILE"] == str(ca_file)
+
+
+@pytest.mark.parametrize(
+    "platform, preset, default_cafile, file_exists",
+    [
+        ("linux", None, None, True),
+        ("win32", None, None, True),
+        ("darwin", "/own/ca.pem", None, True),
+        ("darwin", None, "/default/cert.pem", True),
+        ("darwin", None, None, False),
+    ],
+)
+def test_root_certificate_file_is_left_alone(monkeypatch, tmp_path, platform, preset, default_cafile, file_exists):
+    import os
+
+    import bridge
+
+    ca_file = tmp_path / "cert.pem"
+    if file_exists:
+        ca_file.write_text("")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    if preset:
+        monkeypatch.setenv("SSL_CERT_FILE", preset)
+    _no_default_ca(monkeypatch, default_cafile)
+
+    bridge.use_system_ca_file(platform, str(ca_file))
+
+    assert os.environ.get("SSL_CERT_FILE") == preset
