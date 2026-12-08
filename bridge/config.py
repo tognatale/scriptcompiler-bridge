@@ -1,8 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 
-BRIDGE_VERSION = "1.6.1"
+BRIDGE_VERSION = "1.6.2"
 BRIDGE_NAME = "ScriptCompiler Bridge"
-GITHUB_REPO = "telemacy/scriptcompiler-bridge"
+GITHUB_REPO = "tognatale/scriptcompiler-bridge"
 
 DEFAULT_PORT = 9876
 DEFAULT_HOST = "127.0.0.1"
